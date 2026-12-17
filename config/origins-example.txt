@@ -1,0 +1,19 @@
+# Edge Origin allowlist - example. Copy to config/origins.txt (gitignored) and
+# edit, then sync with:
+#   node scripts/sync-origin-allowlist.js --kvs-arn <KvsArn> --file config/origins.txt
+#
+# One origin per line: scheme://host[:port], no path or trailing slash.
+# Exact match only (no wildcards): list www and the apex domain separately.
+# Internationalized domains must be written in punycode (xn--...), as browsers send them.
+# '#' starts a comment.
+
+https://shop-a.example.com
+https://www.shop-a.example.com
+https://shop-b.example.com
+
+# The bundled demo page (ServiceUrl output of the ECS stack) loads tiles
+# cross-origin, so list it if you use it:
+# https://d1234abcd.cloudfront.net
+
+# Local development (non-default ports are kept):
+# http://localhost:3000

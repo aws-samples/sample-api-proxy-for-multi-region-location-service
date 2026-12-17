@@ -3,6 +3,7 @@ const { parseKeyMap } = require("./keyMap");
 const { parseAllowedOrigins } = require("./cors");
 const { normalizeLanguage } = require("./mapLanguage");
 const { DEFAULT_MAP_LANGUAGE } = require("../config/map-languages");
+const { COUNTRY_RESOLVER_MODES } = require("./countryResolver");
 
 // Pure validation of an already-parsed config object. Throws on any problem.
 // Both `homeRegion` and `enabledRegions` come from the mapping file (its "*"
@@ -21,11 +22,13 @@ function validateConfig(cfg) {
     );
   }
 
-  // The home region is the reverse-geocode guide region only when routing is on.
+  // The home region is the fallback for every unmapped or unresolved country (and
+  // the reverse-geocode region with COUNTRY_RESOLVER=als), so with routing on it
+  // needs global coverage — GrabMaps covers Southeast Asia only.
   if (routingEnabled && GRABMAPS_REGIONS.has(homeRegion)) {
     throw new Error(
       `Home region "${homeRegion}" (marked "*" in config/country-region-map.json) is a ` +
-        `GrabMaps region and cannot be the reverse-geocode guide region while ` +
+        `GrabMaps region and cannot be the global fallback region while ` +
         `MULTI_REGION_ROUTING is on — mark a global-coverage region "*" instead`
     );
   }
@@ -79,7 +82,7 @@ function parseDefaultMapLanguage(value) {
 }
 
 // Parse a positive finite numeric setting. Invalid operator input must fail at
-// startup rather than silently disabling throttling or making a cache unbounded.
+// startup rather than silently disabling throttling.
 function parsePositiveNumber(name, value, fallback, { integer = false } = {}) {
   if (value === undefined || value === "") return fallback;
   const parsed = Number(value);
@@ -88,6 +91,21 @@ function parsePositiveNumber(name, value, fallback, { integer = false } = {}) {
     throw new Error(`${name} must be a ${kind}; received "${value}"`);
   }
   return parsed;
+}
+
+// Parse COUNTRY_RESOLVER: how a coordinate becomes a country (see
+// src/countryResolver.js). Unset → "local". An unknown value throws at startup,
+// like DEFAULT_MAP_LANGUAGE: guessing would quietly change routing accuracy or
+// ALS spend, which the operator chose deliberately.
+function parseCountryResolver(value) {
+  if (value === undefined || value === "") return "local";
+  const mode = String(value).trim().toLowerCase();
+  if (!COUNTRY_RESOLVER_MODES.includes(mode)) {
+    throw new Error(
+      `COUNTRY_RESOLVER must be one of ${COUNTRY_RESOLVER_MODES.join(", ")}; received "${value}"`
+    );
+  }
+  return mode;
 }
 
 // Read raw config from process.env plus the mapping-derived region set and home
@@ -116,14 +134,17 @@ function loadConfig(env = process.env, mapping = {}) {
   // in the CloudFront+ALB topology. Accepts a non-negative integer,
   // "true"/"false", or defaults to false (fail-safe).
   const trustProxy = parseTrustProxy(env.TRUST_PROXY);
-  // FIFO bound for the reverse-geocode grid cache (per-task backstop against
-  // unbounded growth on a long-running, globally-distributed workload).
-  const reverseGeoCacheMax = parsePositiveNumber(
-    "REVERSE_GEO_CACHE_MAX",
-    env.REVERSE_GEO_CACHE_MAX,
-    200_000,
-    { integer: true }
-  );
+  // How lat/lng becomes a country for routing and language defaulting.
+  const countryResolver = parseCountryResolver(env.COUNTRY_RESOLVER);
+  // The reverse-geocode cache this capped was removed (AWS Service Terms §82.4(a)
+  // forbids caching SingleUse geocoding results). Say so instead of silently
+  // ignoring a value an operator still sets.
+  if (env.REVERSE_GEO_CACHE_MAX !== undefined && env.REVERSE_GEO_CACHE_MAX !== "") {
+    console.warn(
+      "[config] REVERSE_GEO_CACHE_MAX is no longer used: reverse-geocode results are not cached. " +
+        "See COUNTRY_RESOLVER."
+    );
+  }
   // Map label language used when a request supplies neither an explicit language
   // nor a country we have a language for. Validated here (fail fast at startup)
   // rather than per request, so a typo can't silently degrade every map to
@@ -138,10 +159,10 @@ function loadConfig(env = process.env, mapping = {}) {
     allowedOrigins,
     rateLimit,
     trustProxy,
-    reverseGeoCacheMax,
+    countryResolver,
     defaultMapLanguage,
   };
   return validateConfig(cfg);
 }
 
-module.exports = { validateConfig, loadConfig, parseDefaultMapLanguage };
+module.exports = { validateConfig, loadConfig, parseDefaultMapLanguage, parseCountryResolver };

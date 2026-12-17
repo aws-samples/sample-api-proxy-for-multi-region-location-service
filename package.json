@@ -9,7 +9,8 @@
   },
   "scripts": {
     "start": "node server.js",
-    "test": "node --test"
+    "test": "node --test",
+    "build:boundaries": "node scripts/build-country-boundaries.js"
   },
   "dependencies": {
     "express": "^5.2.1"

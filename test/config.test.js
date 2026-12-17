@@ -124,15 +124,29 @@ test("loadConfig defaults: no CORS allow origins and 10/s burst 20", () => {
   assert.deepStrictEqual(cfg.allowedOrigins, []);
   assert.strictEqual(cfg.rateLimit.ratePerSec, 10);
   assert.strictEqual(cfg.rateLimit.burst, 20);
-  assert.strictEqual(cfg.reverseGeoCacheMax, 200_000);
+  assert.strictEqual(cfg.countryResolver, "local");
 });
 
-test("loadConfig reads REVERSE_GEO_CACHE_MAX override", () => {
+test("loadConfig reads COUNTRY_RESOLVER and rejects unknown values", () => {
+  const mk = (value) =>
+    loadConfig(
+      { LOCATION_API_KEYS: '{"us-east-1":"k"}', MAP_TILE_DOMAIN: "d", COUNTRY_RESOLVER: value },
+      { regions: new Set(["us-east-1"]), homeRegion: "us-east-1" }
+    );
+  assert.strictEqual(mk("als").countryResolver, "als");
+  assert.strictEqual(mk(" LOCAL ").countryResolver, "local");
+  assert.strictEqual(mk("").countryResolver, "local");
+  assert.throws(() => mk("cache"), /COUNTRY_RESOLVER must be one of local, als; received "cache"/);
+});
+
+test("loadConfig warns that REVERSE_GEO_CACHE_MAX is obsolete instead of silently ignoring it", (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
   const cfg = loadConfig(
     { LOCATION_API_KEYS: '{"us-east-1":"k"}', MAP_TILE_DOMAIN: "d", REVERSE_GEO_CACHE_MAX: "50000" },
     { regions: new Set(["us-east-1"]), homeRegion: "us-east-1" }
   );
-  assert.strictEqual(cfg.reverseGeoCacheMax, 50000);
+  assert.ok(!("reverseGeoCacheMax" in cfg));
+  assert.ok(warn.mock.calls.some((c) => /REVERSE_GEO_CACHE_MAX is no longer used/.test(c.arguments[0])));
 });
 
 test("loadConfig trustProxy: numeric hop count, boolean, or default false (fail safe)", () => {

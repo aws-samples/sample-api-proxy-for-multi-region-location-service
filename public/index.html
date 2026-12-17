@@ -79,13 +79,10 @@
     /* pre-line so a multi-line detail string (address + place type) keeps its
        line breaks — the text is set via textContent, which does not parse HTML. */
     .info-panel p { color: #555; line-height: 1.5; white-space: pre-line; }
-    .locate-btn {
-      position: absolute; bottom: 24px; right: 16px; z-index: 10;
-      width: 44px; height: 44px; border-radius: 50%; border: none;
-      background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.15);
-      cursor: pointer; font-size: 20px;
-    }
-    .locate-btn:hover { background: #f0f0f0; }
+    /* The locate button lives in MapLibre's own bottom-right control stack (see
+       LocateControl), so it stacks ABOVE the attribution control instead of
+       covering it. AWS Service Terms §82.10: attribution must not be obscured. */
+    .maplibregl-ctrl-group .locate-btn { font-size: 16px; line-height: 29px; }
 
     .style-switcher {
       position: absolute; top: 16px; right: 56px; z-index: 10;
@@ -148,8 +145,6 @@
     <p id="info-coords" style="color:#aaa;font-size:12px;margin-top:4px;"></p>
   </div>
 
-  <button class="locate-btn" id="locate-btn" title="定位到当前位置">📍</button>
-
   <div class="style-switcher" id="style-switcher"></div>
 
   <div class="lang-picker" title="地图标注语言。“自动”按国家代码决定（无国家时用服务端默认语言）。">
@@ -162,6 +157,33 @@
     let map, marker;
     // Frontend-owned display names for style ids (the backend returns only ids).
     const STYLE_LABELS = { Standard: "标准", Monochrome: "单色", Hybrid: "混合", Satellite: "卫星" };
+
+    // AWS's data-source and attribution page for Amazon Location Service. It is
+    // one fixed page for every region and provider; the provider-specific
+    // attribution comes from each style descriptor and is shown next to it.
+    const DATA_ATTRIBUTION_LINK =
+      '<a href="https://docs.aws.amazon.com/location/latest/developerguide/data-attribution.html" ' +
+      'target="_blank" rel="noopener noreferrer">地图数据来源与使用条款</a>';
+
+    // Locate button as a MapLibre control (see the CSS note on .locate-btn).
+    class LocateControl {
+      onAdd() {
+        this.container = document.createElement("div");
+        this.container.className = "maplibregl-ctrl maplibregl-ctrl-group";
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "locate-btn";
+        button.title = "定位到当前位置";
+        button.setAttribute("aria-label", "定位到当前位置");
+        button.textContent = "📍";
+        button.addEventListener("click", locateUser);
+        this.container.appendChild(button);
+        return this.container;
+      }
+      onRemove() {
+        this.container.remove();
+      }
+    }
 
     // Fetch a proxied style descriptor and drop its "projection" field.
     // Amazon Location returns projection:{type:"globe"}, but MapLibre 4.7.1
@@ -413,8 +435,24 @@
         // to `false` would disable local rasterization and make every CJK label
         // disappear — don't.
         localIdeographFontFamily: "'PingFang SC', 'Hiragino Sans', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif",
+        // Added explicitly below so it can carry the data-source link; leaving the
+        // default on as well would render the attribution twice.
+        attributionControl: false,
       });
       map.addControl(new maplibregl.NavigationControl(), "top-right");
+      // Data-source notice required alongside Amazon Location data: a link to
+      // the AWS attribution page, appended to (never replacing) the attribution
+      // the style descriptor supplies for its provider (HERE, GrabMaps, ...).
+      // `compact` is left at MapLibre's default (collapsed only on narrow maps),
+      // so on desktop the attribution is always shown in full.
+      map.addControl(
+        new maplibregl.AttributionControl({ customAttribution: DATA_ATTRIBUTION_LINK }),
+        "bottom-right"
+      );
+      // Added AFTER the attribution: MapLibre stacks later bottom-corner controls
+      // above earlier ones, so the attribution keeps the corner and the locate
+      // button sits above it instead of covering it.
+      map.addControl(new LocateControl(), "bottom-right");
 
       // Click anywhere to identify the place there. Registered here because the
       // map only exists once init() has built it.
@@ -912,7 +950,7 @@
 
     // Geolocation — records the user's REAL location as the search bias
     // (distinct from the map center) and centers the map on it.
-    document.getElementById("locate-btn").addEventListener("click", () => {
+    function locateUser() {
       if (!navigator.geolocation) return alert("浏览器不支持定位");
       navigator.geolocation.getCurrentPosition(
         (pos) => {
@@ -921,13 +959,13 @@
           setMarker(lng, lat, "我的位置");
           showInfo("我的位置", "当前设备定位", lng, lat);
           // With no country typed, the located position is now the auto-language
-          // signal (the backend reverse-geocodes it to a country).
+          // signal (the backend resolves it to a country).
           if (!currentLang && !countryCode()) refreshLabelLanguage();
         },
         (err) => alert("定位失败: " + err.message),
         { enableHighAccuracy: true }
       );
-    });
+    }
 
     init();
   </script>

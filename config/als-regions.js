@@ -19,7 +19,7 @@ const ALS_SUPPORTED_REGIONS = new Set([
 ]);
 
 // Regions whose data provider is GrabMaps (SE-Asia optimized, NOT global
-// coverage). Must NOT be used as the reverse-geocode guide region.
+// coverage). Must NOT be the home (global fallback) region while routing is on.
 const GRABMAPS_REGIONS = new Set(["ap-southeast-1", "ap-southeast-5"]);
 
 module.exports = { ALS_SUPPORTED_REGIONS, GRABMAPS_REGIONS };

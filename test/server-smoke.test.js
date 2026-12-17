@@ -32,7 +32,7 @@ function fakeDeps() {
       reverseGeocodeCountry: async () => "JP",
       rewriteStyle: (s) => s,
     },
-    reverseGeocoder: { toCountry: async () => "JP" },
+    countryResolver: { toCountry: async () => "JP" },
     availableStyles: ["Standard"],
   };
 }
@@ -353,9 +353,9 @@ test("place tileRegion falls back to home when country is unmapped", async () =>
 
 test("tile-region resolves a coordinate to its country's region", async () => {
   const deps = fakeDeps();
-  // reverseGeocoder.toCountry returns JP in fakeDeps; map JP → home here
+  // countryResolver.toCountry returns JP in fakeDeps; map JP → home here
   deps.mappingStore.getRegion = (cc) => (cc === "JP" ? "ap-northeast-1" : cc === "SG" ? "ap-southeast-1" : null);
-  deps.reverseGeocoder.toCountry = async () => "SG";
+  deps.countryResolver.toCountry = async () => "SG";
   const app = buildApp(deps);
   const server = app.listen(0);
   const port = server.address().port;
@@ -503,7 +503,7 @@ test("map-style defaults the label language from the countryCode", async () => {
   ]);
 });
 test("map-style defaults the language from the REVERSE-GEOCODED country", async () => {
-  // The fake reverseGeocoder returns JP, so lat/lng alone must yield Japanese —
+  // The fake countryResolver returns JP, so lat/lng alone must yield Japanese —
   // this is what makes the country default work without an explicit countryCode.
   const app = buildApp(labelledStyleDeps());
   const server = app.listen(0);
@@ -974,7 +974,7 @@ test("reverse-geocode rejects malformed and out-of-range coordinates", async () 
 });
 
 test("reverse-geocode defaults the language from the CLICKED position's country", async () => {
-  // The fake reverseGeocoder resolves the position to JP, so the address should
+  // The fake countryResolver resolves the position to JP, so the address should
   // come back in Japanese without the client asking for it.
   let seen;
   const deps = reverseGeoDeps();
@@ -1011,7 +1011,7 @@ test("reverse-geocode with explicit lang skips the display-country lookup when r
   const deps = reverseGeoDeps();
   deps.config.routingEnabled = false;
   let countryLookups = 0;
-  deps.reverseGeocoder = { toCountry: async () => { countryLookups++; return "JP"; } };
+  deps.countryResolver = { toCountry: async () => { countryLookups++; return "JP"; } };
   deps.als.reverseGeocodePlace = async (args) => ({
     title: "x", address: { Country: { Code2: "JP" } }, country: "JP", position: [0, 0], lang: args.lang,
   });
@@ -1032,7 +1032,7 @@ test("reverse-geocode clamps the language for GrabMaps regions", async () => {
   // to GrabMaps, which rejects it. It should degrade to en instead of failing.
   let seen;
   const deps = reverseGeoDeps();
-  deps.reverseGeocoder = { toCountry: async () => "SG" }; // routes to ap-southeast-1
+  deps.countryResolver = { toCountry: async () => "SG" }; // routes to ap-southeast-1
   deps.als.reverseGeocodePlace = async (args) => {
     seen = args;
     return { title: "x", address: { Country: { Code2: "SG" } }, country: "SG", position: [0, 0] };
@@ -1068,7 +1068,7 @@ test("reverse-geocode queries the region that covers the clicked country", async
   // GrabMaps region, not by the home region.
   let seen;
   const deps = reverseGeoDeps();
-  deps.reverseGeocoder = { toCountry: async () => "SG" };
+  deps.countryResolver = { toCountry: async () => "SG" };
   deps.als.reverseGeocodePlace = async (args) => {
     seen = args;
     return { title: "x", address: { Country: { Code2: "SG" } }, country: "SG", position: [0, 0] };
@@ -1108,7 +1108,7 @@ test("reverse-geocode surfaces an ALS 4xx as a client 400, not a 500", async () 
 test("reverse-geocode defaults the language from the position with routing OFF", async () => {
   const deps = reverseGeoDeps();
   deps.config.routingEnabled = false;
-  deps.reverseGeocoder = { toCountry: async () => "DE" };
+  deps.countryResolver = { toCountry: async () => "DE" };
   let seen;
   deps.als.reverseGeocodePlace = async (args) => {
     seen = args;
@@ -1131,7 +1131,7 @@ test("map-style defaults the language from lat/lng with routing OFF", async () =
   // This is the locate-button path: auto mode sends coordinates, not a country.
   const deps = reverseGeoDeps();
   deps.config.routingEnabled = false;
-  deps.reverseGeocoder = { toCountry: async () => "DE" };
+  deps.countryResolver = { toCountry: async () => "DE" };
   deps.als.getStyleDescriptor = async () => ({ sources: {}, layers: [] });
   const app = buildApp(deps);
   const server = app.listen(0);
@@ -1149,7 +1149,7 @@ test("an explicit ?region skips the routing reverse-geocode", async () => {
   // call for an answer that gets discarded.
   const deps = reverseGeoDeps();
   let countryLookups = 0;
-  deps.reverseGeocoder = { toCountry: async () => { countryLookups++; return "DE"; } };
+  deps.countryResolver = { toCountry: async () => { countryLookups++; return "DE"; } };
   deps.als.getStyleDescriptor = async () => ({ sources: {}, layers: [] });
   const app = buildApp(deps);
   const server = app.listen(0);
@@ -1197,7 +1197,7 @@ test("the GrabMaps clamp prefers the deployment default over the built-in en", a
   // better degraded answer there than the hardcoded en.
   const deps = reverseGeoDeps();
   deps.config.defaultMapLanguage = "th";
-  deps.reverseGeocoder = { toCountry: async () => "SG" };
+  deps.countryResolver = { toCountry: async () => "SG" };
   let seen;
   deps.als.reverseGeocodePlace = async (args) => {
     seen = args;

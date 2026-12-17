@@ -172,30 +172,6 @@ function createAlsClient({
     return resp.json();
   }
 
-  // Which (region, style) pairs we've already reported cache headers for. Bounded
-  // by the deployment: styleName is validated against the detected styles and
-  // region against the configured set before reaching here, so this can hold at
-  // most regions x styles entries (~26 for the reference mapping).
-  const cacheHeadersLogged = new Set();
-
-  // Log the UPSTREAM cache headers once per (region, style). ALS documents
-  // GetStyleDescriptor as returning Cache-Control and ETag; we want the real
-  // values to decide whether a descriptor cache is worth adding and what TTL to
-  // use, but not a line per request — hence once per combination.
-  //
-  // Deliberately logs only region/style/headers, never the request URL: the URL
-  // carries ?key=<apiKey> and would leak it into CloudWatch.
-  function logStyleCacheHeaders(resp, region, styleName) {
-    const pair = `${region}/${styleName}`;
-    if (cacheHeadersLogged.has(pair)) return;
-    cacheHeadersLogged.add(pair);
-    const h = (name) => resp.headers?.get(name) || "(none)";
-    console.log(
-      `[als] getStyleDescriptor ${pair} upstream cache headers: ` +
-        `cache-control=${h("cache-control")} etag=${h("etag")} age=${h("age")}`
-    );
-  }
-
   // Descriptor URL for a style. The key goes through URLSearchParams like every
   // other call rather than being interpolated raw: an API key is an opaque token
   // and a future format with a reserved character (& # +) would otherwise
@@ -214,7 +190,6 @@ function createAlsClient({
       "getStyleDescriptor",
       region
     );
-    logStyleCacheHeaders(resp, region, styleName);
     return resp.json();
   }
 
@@ -234,10 +209,12 @@ function createAlsClient({
 
   // POST /v2/reverse-geocode. `body` carries the operation-specific fields.
   //
-  // IntendedUse is left at the ALS default of SingleUse (results are NOT
-  // persisted). Storing reverse-geocode results requires IntendedUse=Storage
-  // per the terms of service AND is billed at a higher rate, so it must be an
-  // explicit decision — never a silent default.
+  // IntendedUse is left at the ALS default of SingleUse: each result serves the
+  // request that asked for it and is never cached or stored. AWS Service Terms
+  // §82.4(a) allows storing or caching geocoding results only when they were
+  // requested with IntendedUse=Storage (billed at a higher rate), and §82.5(a)
+  // forbids it for HERE data in Japan even then. Adding a cache here is therefore
+  // a terms decision, not a performance tweak.
   async function postReverseGeocode({ region, key, lat, lng, extra = {} }, op) {
     const params = new URLSearchParams({ key });
     const resp = await fetchOk(

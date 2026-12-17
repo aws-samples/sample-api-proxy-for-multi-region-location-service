@@ -5,6 +5,10 @@ Description: CLOUDFRONT-scoped AWS WAF WebACL (edge rate limiting) for the Locat
 # (infra/ecs-fargate.yaml) stays in the CUSTOMER'S BUSINESS REGION and just
 # references this WebACL's ARN via its WebACLArn parameter. CloudFront is global,
 # so a distribution created by the regional stack can attach this global WebACL.
+#
+# Deploy it TWICE - once for the app/API distribution and once for the map-tile
+# distribution (infra/cloudfront-map-proxy.yaml, WebACLArn parameter). A map view
+# issues far more tile requests than API calls, so the two need different limits.
 
 Parameters:
   WafRateLimit:
@@ -17,6 +21,20 @@ Parameters:
       the per-task in-app limiter (which is per-task and only protects ALS
       spend). Requests blocked here never reach ALB/ECS/ALS, so they cost
       ~nothing and don't burn ALS quota.
+  WafOriginRateLimit:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    Description: >-
+      Optional per-Origin cap: max requests per rolling 5-minute window for each
+      distinct Origin header (i.e. per frontend site), summed over ALL of that
+      site's visitors. 0 = disabled; otherwise at least 10. Bounds how much a
+      single (possibly spoofed) allowlisted Origin can consume. Set it ABOVE the
+      peak legitimate traffic of your busiest site, or that site's real users
+      get blocked. Requests without an Origin header are not counted.
+
+Conditions:
+  HasOriginRateRule: !Not [!Equals [!Ref WafOriginRateLimit, "0"]]
 
 Resources:
   WebACL:
@@ -42,8 +60,29 @@ Resources:
             SampledRequestsEnabled: true
             CloudWatchMetricsEnabled: true
             MetricName: !Sub "${AWS::StackName}-ratelimit"
+        - !If
+          - HasOriginRateRule
+          - Name: RateLimitPerOrigin
+            Priority: 1
+            Action:
+              Block: {}
+            Statement:
+              RateBasedStatement:
+                Limit: !Ref WafOriginRateLimit
+                AggregateKeyType: CUSTOM_KEYS
+                CustomKeys:
+                  - Header:
+                      Name: origin
+                      TextTransformations:
+                        - Priority: 0
+                          Type: LOWERCASE
+            VisibilityConfig:
+              SampledRequestsEnabled: true
+              CloudWatchMetricsEnabled: true
+              MetricName: !Sub "${AWS::StackName}-ratelimit-origin"
+          - !Ref "AWS::NoValue"
 
 Outputs:
   WebACLArn:
-    Description: Pass this as the WebACLArn parameter of the ecs-fargate stack
+    Description: Pass this as the WebACLArn parameter of the ecs-fargate stack (or the tile stack)
     Value: !GetAtt WebACL.Arn

@@ -6,9 +6,9 @@ const { ALS_SUPPORTED_REGIONS } = require("../config/als-regions");
 // file is the single source of truth for which regions are in use.
 //
 // Exactly one region must include the "*" wildcard in its country list. That
-// marks the HOME region: the fallback for unmatched countries and the reverse-
-// geocode guide region. "*" is not a country; the home region may also serve
-// specific countries (e.g. ["*", "JP"]).
+// marks the HOME region: the fallback for unmatched countries (and, with
+// COUNTRY_RESOLVER=als, the reverse-geocode region). "*" is not a country; the
+// home region may also serve specific countries (e.g. ["*", "JP"]).
 //
 // Validates ALS support, rejects duplicate countries, and requires exactly one
 // home region. Returns { map, regions, homeRegion }.
@@ -82,6 +82,9 @@ function createMappingStore(filePath) {
     regions,
     homeRegion,
     size: map.size,
+    // Every mapped country code (no "*"), so startup can check the local
+    // boundary data covers them.
+    countryCodes: [...map.keys()],
   };
 }
 

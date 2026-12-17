@@ -3,7 +3,7 @@ const path = require("path");
 const { loadConfig } = require("./src/config");
 const { createMappingStore } = require("./src/mappingStore");
 const { createAlsClient } = require("./src/alsClient");
-const { createReverseGeocoder } = require("./src/reverseGeocoder");
+const { createCountryResolver, loadCountryBoundaries } = require("./src/countryResolver");
 const { resolveRegion } = require("./src/regionResolver");
 const { parseCoords } = require("./src/coords");
 const { createCorsMiddleware } = require("./src/cors");
@@ -45,7 +45,7 @@ function applyKeepAliveTimeouts(server) {
 }
 
 // Build the express app from injected dependencies (testable).
-function buildApp({ config, mappingStore, als, reverseGeocoder, availableStyles }) {
+function buildApp({ config, mappingStore, als, countryResolver, availableStyles }) {
   const app = express();
   // Behind CloudFront→ALB, req.ip must be the real (unspoofable) client for
   // per-IP rate limiting. TRUST_PROXY=2 (the CloudFront+ALB hop count) reads the
@@ -159,7 +159,7 @@ function buildApp({ config, mappingStore, als, reverseGeocoder, availableStyles 
       {
         homeRegion: config.homeRegion,
         getRegion: (cc) => mappingStore.getRegion(cc),
-        reverseGeocodeToCountry: (la, ln) => reverseGeocoder.toCountry(la, ln),
+        reverseGeocodeToCountry: (la, ln) => countryResolver.toCountry(la, ln),
       }
     );
     if (result.source.endsWith("fallback")) {
@@ -172,12 +172,12 @@ function buildApp({ config, mappingStore, als, reverseGeocoder, availableStyles 
   // therefore independent of routing. Routing usually resolves a country already;
   // when it did not attempt a lookup (routing disabled or an explicit region),
   // resolve one here. If routing already attempted and failed, do not immediately
-  // repeat the same uncached failure and double the upstream load.
+  // repeat the same failed lookup (in "als" mode that would double upstream load).
   async function countryForLanguage({ resolvedCountry, routingSource, lat, lng }) {
     if (resolvedCountry) return resolvedCountry;
     if (routingSource && routingSource.startsWith("reverse-")) return null;
     if (lat == null || lng == null) return null;
-    return reverseGeocoder.toCountry(lat, lng);
+    return countryResolver.toCountry(lat, lng);
   }
 
   app.get("/health", (req, res) => res.json({ status: "ok" }));
@@ -321,12 +321,13 @@ function buildApp({ config, mappingStore, als, reverseGeocoder, availableStyles 
 
   // What is at this coordinate? Backs "click the map to identify a place".
   //
-  // Two ALS calls by design: the first (inside resolveTargetFor) reverse-geocodes
-  // through the HOME region just to learn the country, so the DETAILED lookup can
-  // then run in the region whose provider actually covers that country — which is
-  // the whole point of regional routing (a Singapore click should be answered by
-  // GrabMaps data, not by the home region's). The country lookup is cached in
-  // ~1.1 km cells for one hour, with concurrent cold misses coalesced.
+  // First the clicked position's country is resolved (inside resolveTargetFor),
+  // so the DETAILED lookup can run in the region whose provider actually covers
+  // that country — the whole point of regional routing (a Singapore click should
+  // be answered by GrabMaps data, not by the home region's). With
+  // COUNTRY_RESOLVER=local that step is a local boundary lookup and this endpoint
+  // makes one ALS call; with "als" it is a home-region ReverseGeocode, so two.
+  // Neither result is cached (AWS Service Terms §82.4(a)).
   app.get("/api/reverse-geocode", async (req, res) => {
     const coords = parseCoords(req.query.lat, req.query.lng);
     if (!coords.valid) return res.status(400).json({ error: coords.error });
@@ -402,7 +403,7 @@ function buildApp({ config, mappingStore, als, reverseGeocoder, availableStyles 
       let tileRegion = config.homeRegion;
       let country = null;
       if (coords.lat != null) {
-        country = await reverseGeocoder.toCountry(coords.lat, coords.lng);
+        country = await countryResolver.toCountry(coords.lat, coords.lng);
         if (country) tileRegion = mappingStore.getRegion(country) || config.homeRegion;
       }
       res.json({ tileRegion, country });
@@ -584,19 +585,41 @@ async function main() {
     homeRegion: mappingStore.homeRegion,
   });
   const als = createAlsClient();
-  const reverseGeocoder = createReverseGeocoder({
+  // Only the local mode needs the boundary file; "als" never touches it, so an
+  // image without the data still starts in that mode.
+  const boundaries = config.countryResolver === "local" ? loadCountryBoundaries() : null;
+  if (boundaries) {
+    // A mapped country the boundary data cannot produce is never routed to its
+    // region from lat/lng (only via an explicit countryCode). Not fatal — the
+    // operator may map it for countryCode callers only — but worth one warning.
+    const unreachable = mappingStore.countryCodes.filter((cc) => !boundaries.codes.has(cc));
+    if (unreachable.length) {
+      console.warn(
+        `[country] mapped countries with no boundary in ${boundaries.source.name} ` +
+          `${boundaries.source.version} (reachable only via countryCode): ${unreachable.join(", ")}`
+      );
+    }
+  }
+  const countryResolver = createCountryResolver({
+    mode: config.countryResolver,
+    boundaries,
     homeRegion: config.homeRegion,
     getKey: (r) => config.keyMap.get(r),
     reverseGeocodeCountry: als.reverseGeocodeCountry,
-    maxSize: config.reverseGeoCacheMax,
   });
   const availableStyles = await detectStyles(als, config);
 
-  const app = buildApp({ config, mappingStore, als, reverseGeocoder, availableStyles });
+  const app = buildApp({ config, mappingStore, als, countryResolver, availableStyles });
   const server = app.listen(PORT, () => {
     console.log(`🗺️  Proxy running at http://localhost:${PORT}`);
     console.log(`   Home region (mapping "*"): ${config.homeRegion}`);
     console.log(`   MULTI_REGION_ROUTING: ${config.routingEnabled}`);
+    console.log(
+      `   Country resolver: ${config.countryResolver}` +
+        (boundaries
+          ? ` (${boundaries.source.name} ${boundaries.source.version}, ${boundaries.codes.size} codes)`
+          : ` (home-region ReverseGeocode per lookup, not cached)`)
+    );
     console.log(`   Regions (from mapping): ${[...config.enabledRegions].join(", ")}`);
     console.log(`   Mapping entries: ${mappingStore.size}`);
     console.log(`   Available styles: ${availableStyles.join(", ")}`);

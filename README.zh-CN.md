@@ -15,7 +15,7 @@
 
 **多区域路由**：不同 ALS 区域的地图数据来源不同，且有针对性优化（例如东南亚的 GrabMaps）。本代理根据请求国家路由到对应区域，让用户获得最佳的本地地图/搜索质量。路由由「国家→区域」映射驱动，并可用一个总开关整体开启/关闭。
 
-**弹性伸缩降低成本**：生产环境采用 ECS Fargate + Auto Scaling，根据 CPU 利用率在最小实例数与上限之间调整容量。低流量仍保留高可用所需的最小 task，高峰期自动扩容；CloudFront 边缘缓存进一步减少回源请求。
+**弹性伸缩降低成本**：生产环境采用 ECS Fargate + Auto Scaling，根据 CPU 利用率在最小实例数与上限之间调整容量。低流量仍保留高可用所需的最小 task，高峰期自动扩容。
 
 ## 功能
 
@@ -34,13 +34,13 @@
 ```
 请求
   ├── 带 countryCode            → 在映射中查区域 → 目标区域
-  ├── 带 lat/lng、无国家         → 用 home 区域逆地理编码得到国家 → 查映射 → 目标区域
+  ├── 带 lat/lng、无国家         → 判定所在国家（COUNTRY_RESOLVER）→ 查映射 → 目标区域
   └── 无输入 / 未匹配 / 出错      → home 区域（回落）
 ```
 
 - **「国家→区域」映射**（`config/country-region-map.json`）是**唯一事实源**：其顶层 key 即为区域集（每个 key 生成一条 CloudFront 行为、需要一个 API key、启动时校验），其中一个区域在国家列表里用 `"*"` 标记为 **home**。
-- **home 区域**是缺省/引导区域：用于把坐标逆地理编码为国家，也是任何国家没有匹配时的回落区域。通过在该区域的国家列表里放 `"*"` 来指定（如 `"ap-northeast-1": ["*"]`，或 `["*", "JP"]` 表示它同时也服务具体国家）。必须且只能有一个区域被标记。**没有 `HOME_REGION` 环境变量**——由映射文件定义。
-- home 区域在路由开启时必须是全球覆盖区域（不能是 GrabMaps 区 `ap-southeast-1` / `ap-southeast-5`），因为逆地理编码全球任意坐标需要全球覆盖。
+- **home 区域**是缺省区域：坐标判定不出国家、或国家没有匹配时都回落到它；`COUNTRY_RESOLVER=als` 时它还负责把坐标逆地理编码为国家（见下文「坐标→国家判定」）。通过在该区域的国家列表里放 `"*"` 来指定（如 `"ap-northeast-1": ["*"]`，或 `["*", "JP"]` 表示它同时也服务具体国家）。必须且只能有一个区域被标记。**没有 `HOME_REGION` 环境变量**——由映射文件定义。
+- home 区域在路由开启时必须是全球覆盖区域（不能是 GrabMaps 区 `ap-southeast-1` / `ap-southeast-5`），因为全球任何未映射或判定不出国家的坐标都由它应答。
 - 路由**关闭**时，所有请求都走 home 区域——与普通单区域代理完全一致。
 
 ## 架构
@@ -49,12 +49,22 @@
 浏览器
   ├── 地址搜索 → Express 后端 → ALS Geo Places（目标区域，服务端 key）
   ├── 地图样式 → Express 后端（拉取 descriptor + 重写瓦片 URL 到 CloudFront）
-  └── 地图瓦片 → CloudFront /<region>/*（边缘缓存 + 注入该区域 key）→ ALS Geo Maps
+  └── 地图瓦片 → CloudFront /<region>/*（注入该区域 key，不缓存）→ ALS Geo Maps
 ```
+
+## 地图数据署名
+
+Amazon Location 的数据来自第三方提供方（HERE、GrabMaps、Esri 以及 Overture/OpenStreetMap）。[AWS Service Terms 第 82.10 条](https://aws.amazon.com/service-terms/)要求把这些署名传递给最终用户，不得删除、修改或遮挡。
+
+- **地图上：** 每个 style descriptor 都带有其提供方的署名，内容随区域而不同。MapLibre 把它显示在右下角。演示页面保留这个位置，并把定位按钮放在署名上方，避免遮挡。窄屏时 MapLibre 会把署名收起为 ⓘ 按钮，用户可以展开查看。
+- **数据来源链接：** 署名旁边显示指向 AWS [Terms of use and data attribution](https://docs.aws.amazon.com/location/latest/developerguide/data-attribution.html) 页面的链接。这个页面是固定的，所有区域和提供方通用。
+- **自建前端：** 如果基于本 API 开发自己的界面，请保持地图署名控件可见且不被遮挡，不要覆盖 style 中的 `attribution` 字段，并向最终用户提供同一个链接，例如放在地图角落或最终用户条款中。`/api/suggest`、`/api/place` 和 `/api/reverse-geocode` 返回的地址和地点文本同样是 Amazon Location 数据，也适用这个链接。
 
 ## API 防护与安全说明
 
-**CORS（`/api`）** —— 不设置 `ALLOWED_ORIGINS` 时不发送 CORS 允许头，跨源浏览器 JavaScript 因而无法读取响应；需要跨域时显式配置允许的前端源。CORS 不是身份验证或配额边界：非浏览器客户端可以不发或伪造 `Origin`，且浏览器仍可能发送不受允许的简单请求，只是不把响应暴露给脚本。生产环境避免用 `*`，并用限流、WAF 和回源防护控制滥用。API 不携带 cookie/凭证，因此这里不涉及 CSRF。
+**CORS（`/api`）** —— 不设置 `ALLOWED_ORIGINS` 时不发送 CORS 允许头，跨源浏览器 JavaScript 因而无法读取响应；需要跨域时显式配置允许的前端源。CORS 不是身份验证或配额边界：非浏览器客户端可以不发或伪造 `Origin`，且浏览器仍可能发送不受允许的简单请求，只是不把响应暴露给脚本。前端域名较少时显式列出；域名较多（例如数千个独立站）时可设为 `*`，改由[边缘 Origin 白名单](#5-可选边缘-origin-白名单)决定哪些站点能调用。无论哪种，都要配合限流、WAF 和回源防护控制滥用。API 不携带 cookie/凭证，因此这里不涉及 CSRF。
+
+**边缘 Origin 白名单（可选，瓦片 + `/api`）** —— CloudFront Function 在边缘检查浏览器发送的 `Origin`，不在 KeyValueStore 白名单里的请求直接返回 403（响应头 `x-origin-allowlist: denied`），不回源、不调用 ALS、不产生 ALS 费用。与 CORS 的区别：CORS 只决定浏览器能否*读取*响应，请求本身照常回源计费，且只覆盖 `/api`；白名单在边缘*拒绝*请求，并同时覆盖瓦片分发。它能阻止**其他网站**在访客浏览器里盗用地图和接口（浏览器 JS 无法伪造 `Origin`），但**不是身份验证**：脚本、服务端程序可以伪造任意 `Origin`，这部分由 WAF 限流兜底。见[步骤 5](#5-可选边缘-origin-白名单)。
 
 > 在 CloudFront 后面必须转发 `Origin`、`Access-Control-Request-Method` 和 `Access-Control-Request-Headers`；`infra/ecs-fargate.yaml` 已配置。
 
@@ -92,10 +102,10 @@
 
 **语言参数：** `lang` 可选，接受 `zh-CN` 这类 BCP 47 标签。`/api/map-style` 与 `/api/map-labels` 会提取主语言 ISO 639-1 代码，并要求它属于配置的 68 种标注语言；`/api/suggest`、`/api/place` 与 `/api/reverse-geocode` 则采用独立的 GeoPlaces 语言契约：保留规范化后的完整标签（`zh-CN` 仍是 `zh-CN`），格式错误的标签返回 400，主语言不在 Amazon Location 任何一份清单里的标签（如 `lang=cn`、`lang=xx`）同样返回 400；路由到 GrabMaps 时会钳制到该提供方公开支持的子集。
 
-**省略 `lang` 时，这三个端点不会退回英文**——它们走与地图标注相同的链路：先看请求的 `countryCode`（或由 `lat`/`lng` 逆地理编码出的国家），再看 `DEFAULT_MAP_LANGUAGE`。因此在东京搜索无需客户端指定就会返回日文。两点需要知道：
+**省略 `lang` 时，这三个端点不会退回英文**——它们走与地图标注相同的链路：先看请求的 `countryCode`（或由 `lat`/`lng` 判定出的国家），再看 `DEFAULT_MAP_LANGUAGE`。因此在东京搜索无需客户端指定就会返回日文。两点需要知道：
 
 - 这与直接调用 GeoPlaces 不同（后者默认英文）。想要固定英文的客户端必须显式传 `lang=en`。
-- 由 `lat`/`lng` 推导国家需要调用 ALS 做一次逆地理编码：每个任务、每个约 1.1 km 网格的结果缓存 1 小时；同一冷网格的并发请求会合并为一次上游调用。
+- 由 `lat`/`lng` 推导国家按 `COUNTRY_RESOLVER` 进行（见下文「坐标→国家判定」）：默认在本地查边界，设为 `als` 时调用一次 ALS 逆地理编码且不缓存。传 `countryCode` 或显式 `lang` 可以省掉这一步。
 
 
 几处需要注意的地方：
@@ -137,11 +147,11 @@ home 区域与部署区域相互独立，可相同也可不同（例如：为降
 | `MULTI_REGION_ROUTING` | 总开关，默认 `false`（单区域：一切走 home 区域）。 | `true` |
 | `LOCATION_API_KEYS` | region→API Key 的 JSON（每 key 含 geo-places + geo-maps）。以一个 Secrets Manager secret 提供。 | `{"ap-northeast-1":"v1.public.xxx"}` |
 | `MAP_TILE_DOMAIN` | CloudFront 瓦片域名（CloudFront 栈的输出）。 | `d123.cloudfront.net` |
-| `ALLOWED_ORIGINS` | `/api` 的 CORS 允许源列表（逗号分隔）。不设置则不发 CORS 允许头；这只控制浏览器脚本能否读取跨源响应，不是身份验证。 | `https://app.example.com` |
+| `ALLOWED_ORIGINS` | `/api` 的 CORS 允许源列表（逗号分隔）。不设置则不发 CORS 允许头；这只控制浏览器脚本能否读取跨源响应，不是身份验证。**前端与 API 不同域时必须设置**；域名较多时可设为 `*`，配合边缘 Origin 白名单（步骤 5）。 | `https://app.example.com` |
 | `API_RATE_PER_SEC` | `/api` 每源 IP 的持续速率（令牌桶补充速率）。默认 `10`。 | `20` |
 | `API_RATE_BURST` | `/api` 每源 IP 的突发容量（令牌桶大小）。默认 `20`。 | `40` |
 | `TRUST_PROXY` | Express `trust proxy` 值——代理跳数，使限流拿到真实、不可伪造的客户端 IP。**默认 `false`**（安全兜底：未设置/为空或无法识别的值都不信任客户端传来的 `X-Forwarded-For`，限流无法被绕过；坏值还会打告警）。在 CloudFront→ALB 之后应设为 `2`（跳数）——ECS 栈默认已传 `TrustProxy=2`。 | `2` |
-| `REVERSE_GEO_CACHE_MAX` | 逆地理编码网格缓存的 FIFO 上限（每任务，防止无界增长的兜底）。默认 `200000`。 | `200000` |
+| `COUNTRY_RESOLVER` | 路由和默认语言所需的「坐标→国家」判定方式：`local`（内置 Natural Earth 边界，不调用 ALS）或 `als`（每次在 home 区域调用一次 ReverseGeocode，不缓存）。默认 `local`。取值非法则**启动即失败**。见「坐标→国家判定」。 | `als` |
 | `DEFAULT_MAP_LANGUAGE` | 兜底的地图标注语言（ISO 639-1）。仅在既无显式 `lang`、也无法从国家码推断时使用。默认 `en`。取值非法则**启动即失败**（避免全站悄悄退回英文）。 | `zh` |
 
 > 在用区域**和 home 区域**都**不是**环境变量——它们来自 `config/country-region-map.json`（其 key,以及被 `"*"` 标记的区域）。本地通过 `export` 设置上面这些变量；生产环境通过 CloudFormation 参数传入（见下文）。两种机制相互独立。
@@ -160,8 +170,8 @@ home 区域与部署区域相互独立，可相同也可不同（例如：为降
 ```
 
 - 每个顶层 key 都是一个在用区域（生成 CloudFront 行为、需要 key、启动时校验）。
-- 必须且只能有一个区域在国家列表里含 `"*"`——它标记 **home 区域**（回落 + 逆地理编码引导）。该区域也可同时服务具体国家（如上），或仅作回落（`"ap-northeast-1": ["*"]`）。
-- 未列出的国家分两种情况，取决于请求怎么给出这个国家：**显式传 `countryCode`** 会被拒绝并返回 **400**（`Unsupported countryCode "XX" (not a served country in the mapping)`）——映射表就是「已服务国家」的准入名单，光是合法的 ISO 码还不够；而由 **`lat`/`lng` 反查得到的国家**则回落到 home 区域（记日志，不报错）。所以新开一个市场，必须把它加进这个文件。
+- 必须且只能有一个区域在国家列表里含 `"*"`——它标记 **home 区域**（回落区域；`COUNTRY_RESOLVER=als` 时也是逆地理编码区域）。该区域也可同时服务具体国家（如上），或仅作回落（`"ap-northeast-1": ["*"]`）。
+- 未列出的国家分两种情况，取决于请求怎么给出这个国家：**显式传 `countryCode`** 会被拒绝并返回 **400**（`Unsupported countryCode "XX" (not a served country in the mapping)`）——映射表就是「已服务国家」的准入名单，光是合法的 ISO 码还不够；而由 **`lat`/`lng` 判定出的国家**则回落到 home 区域（记日志，不报错）。所以新开一个市场，必须把它加进这个文件。
 - 加入某个国家之前，先确认目标区域的地图数据提供方对它的覆盖质量。把一个国家路由到本地数据薄弱的区域，比不列出、让它走 home 区域更糟——所以示例文件故意只列了一部分国家，它是一份需要你逐个核实的起点，而不是照着往下抄的清单。
 
 **真实的** `config/country-region-map.json` 已加入 `.gitignore`（国家清单因部署而异），仓库只跟踪 `config/country-region-map-example.json`。请从示例创建你的真实文件：
@@ -174,6 +184,38 @@ cp config/country-region-map-example.json config/country-region-map.json
 - **单区域**：只保留一个区域并标记为 home，例如 `{ "us-east-1": ["*"] }`（所有国家都回落到它）。
 
 该文件是运行时必需的：应用启动时读取它，缺失会直接启动失败（错误信息会提示执行上面的 `cp`）。`docker build` 也会把它打包进镜像，因此构建前同样需先准备好。
+
+## 坐标→国家判定（`COUNTRY_RESOLVER`）
+
+请求带 `lat`/`lng` 但没有 `countryCode` 时（例如每次点击地图），需要先判定所在国家，才能决定路由区域和默认语言。`COUNTRY_RESOLVER` 决定判定方式：
+
+| | `local`（默认） | `als` |
+|---|---|---|
+| 方式 | 用内置的 [Natural Earth](https://www.naturalearthdata.com/) 1:10m 国界（`data/country-boundaries.json.gz`）做点在多边形内判定 | 每次在 home 区域调用一次 `ReverseGeocode` |
+| 延迟 | 进程内计算，几十微秒 | 一次 ALS 往返，且发生在请求本身的 ALS 调用之前 |
+| ALS 费用 | 无 | 每次多一次 ReverseGeocode |
+| 与 ALS 是否一致 | 通常一致；边境线几百米范围内可能不同 | 始终一致（同一份数据） |
+| 适用场景 | 更看重延迟和成本、不要求边境处与 ALS 完全一致 | 国家必须与 ALS 返回的一致 |
+
+**两种模式都不缓存 ALS 结果。** [AWS Service Terms 第 82.4(a) 条](https://aws.amazon.com/service-terms/)只允许缓存以 `IntendedUse=Storage` 请求得到的地理编码结果，而第 82.5(a) 条规定 HERE 的日本数据即使设为 Storage 也不能缓存。Natural Earth 属于公有领域，不是 Amazon Location 的数据，所以本地模式可以把它保存在内存里。
+
+`local` 模式的已知局限：
+
+- 国界按 1:10m 概化，距边境几百米以内的点可能被判到邻国。请求仍会成功，只是按邻国路由区域和选择语言。
+- 只覆盖陆地。近海的点判定不出国家，回落到 home 区域。
+- 没有 ISO 代码的地区同样回落到 home 区域，包括索马里兰、北塞浦路斯、克里米亚、朝韩非军事区和部分礁屿等争议或特殊地区。
+- 启动时，若映射里有边界数据无法判定出的国家，应用会打印告警；这类国家只能通过显式 `countryCode` 访问。
+
+按内置数据实测：每个任务加载约 0.1 秒、内存增加约 10 MB；单次判定平均约 17 µs，最慢约 100 µs（加拿大北极海岸）。
+
+### 更新国家边界数据
+
+Natural Earth 很少发布新版本（当前锁定 `v5.1.2`），国界本身也很少变化，所以这是偶尔手工执行的任务，不需要定时更新：
+
+1. 到 [Natural Earth Releases](https://github.com/nvkelso/natural-earth-vector/releases) 查看是否有新版本。
+2. 在 `scripts/build-country-boundaries.js` 中同时更新 `SOURCE.version`、`SOURCE.url` 和 `SOURCE.sha256`。校验和不匹配时构建会直接拒绝。
+3. 运行 `npm run build:boundaries`。网络较慢时可以先自行下载 GeoJSON，再传入路径：`node scripts/build-country-boundaries.js <file.geojson>`。脚本会打印新增和删除的国家代码。
+4. 运行 `npm test`。测试会检查一组参考坐标（包括 Natural Earth 存储方式特殊的法国、挪威等代码），并确认示例映射中的每个国家都能被判定出来。之后提交重新生成的文件，并发布新镜像。
 
 ## 点击地图识别地点
 
@@ -191,7 +233,7 @@ cp config/country-region-map-example.json config/country-region-map.json
 >
 > 响应里的 `language` 字段回报实际使用的语言，且当它与用户所选语言不同时，演示页面会在信息面板里标出来——这样「日文标注下出现英文地址」读起来是有意的降级，而不是 bug。
 
-> **`IntendedUse` 保持默认的 `SingleUse`（不持久化）。** 若要把逆地理编码结果落库，按服务条款必须显式设为 `Storage`，且计费更高——这必须是一个明确的决定，不能是默认行为。
+> **`IntendedUse` 保持默认的 `SingleUse`，结果一律不缓存。** 每次逆地理编码的结果只用于发起它的那个请求。按 AWS Service Terms 第 82.4(a) 条，存储或缓存地理编码结果必须设为 `IntendedUse=Storage`，且计费更高；HERE 的日本数据则完全不允许（第 82.5(a) 条）。这必须是一个明确的决定，不能是默认行为。
 
 ## 地图标注语言
 
@@ -208,7 +250,7 @@ Amazon Location 的**动态（矢量瓦片）地图没有服务端语言参数**
 语言的决定顺序：
 
 1. `GET /api/map-style?lang=<ISO 639-1>` —— 显式指定，优先级最高。接受完整 BCP 47 标签（`zh-CN` → `zh`）。**不支持的取值返回 400**（例如 `lang=cn`，中文的 ISO 639-1 是 `zh`），而不是悄悄退回英文。
-2. **按国家码**（缺省行为）：由请求里的 `countryCode`，或 `lat`/`lng` 逆地理编码出的国家，查 `config/map-languages.js` 的 `COUNTRY_LANGUAGE` 表得到。逆地理编码结果复用路由已经算出的国家，不会多调一次 ALS。
+2. **按国家码**（缺省行为）：由请求里的 `countryCode`，或由 `lat`/`lng` 判定出的国家，查 `config/map-languages.js` 的 `COUNTRY_LANGUAGE` 表得到。判定结果复用路由已经算出的国家，不会多判定一次。
 3. `DEFAULT_MAP_LANGUAGE`（默认 `en`）。
 
 注意 `?region` 只决定**瓦片来自哪个区域**，不影响语言——一个区域覆盖多个国家，两件事是独立的决策。
@@ -236,29 +278,7 @@ Satellite 样式没有标注图层，ALS 文档也说明它不支持语言，此
 
 区域切换和地图样式切换仍走 `/api/map-style`：它们本来就需要新的 descriptor，而那个请求已经带上了正确的语言。
 
-注意这条路径省的是浏览器流量和样式重建，**不省上游那次 ALS `GetStyleDescriptor` 调用**。若要减少 ALS 调用量，应另外给 `(region, style)` 加服务端 descriptor 缓存——下一节记录了为此实测到的上游行为。
-
-### 上游缓存行为（实测）
-
-`getStyleDescriptor` 会按 `(region, style)` 各打印一次上游缓存头（去重，且不打印 URL——URL 带 `?key=`）。跨 7 个区域、3 种样式共 11 个组合的实测结果完全一致：
-
-```
-cache-control=max-age=86400,must-revalidate   etag=(none)
-```
-
-由此确定的三件事：
-
-- **`max-age` 是 24 小时，很长。** 命中率 `λT/(1+λT)`，TTL=24h 的盈亏平衡线是「每个 key 每任务每天 1 次请求」，任何真实流量都能跨过。TTL 不会是约束项。
-- **没有 `ETag`。** 尽管 AWS 文档把 `ETag` 列为该 API 的响应头，真实响应里并没有（已排除日志漏读与中间层剥头：ECS 直连 `maps.geo.<region>.amazonaws.com`，瓦片才走 CloudFront）。所以**无法用 `If-None-Match` 做廉价 revalidate**，到期只能整份重取，拿不到 304。
-- **`must-revalidate`** 意味着过期后不得在未验证的情况下继续使用。结合上一条，"验证"等于"整份重取"，因此 TTL 不要超过 86400，也不要做 stale-while-revalidate。
-
-因为没有 validator，**限制陈旧程度的唯一手段就是缩短 TTL**。26 条 descriptor 合计约 2.1 MB，刷新成本很低（TTL=1h 且 26 个 key 全活跃约 50 MB/天/任务，实际只有少数热 key，约 3 MB/天/任务），所以建议默认 1 小时、可配置到 86400——用几 MB 流量换「AWS 更新样式后 1 小时内生效」，比 24 小时的盲区划算。
-
-真要实现时有两点提醒：
-
-- **缓存原始 JSON 字符串，不要缓存解析后的对象。** `als.rewriteStyle()` 会**原地**改写传入对象的 `sources[*].tiles`、`glyphs`、`sprite`；把缓存对象直接交给它，第一次请求就会把缓存副本改成"已代理"状态，之后再进去 `replace` 找不到原始域名，会静默返回一份被改过的 style。存字符串每次 `JSON.parse`（135 KB 实测约 1 ms）既天然安全，内存也小得多（26 份实测 2.1 MB vs 存对象 15.1 MB）。
-- **不需要 Redis/ElastiCache。** 26 个条目、2.1 MB，任务内存是 512 MB；且同一 `(region, style)` 在 TTL 内等价，没有跨任务失效的语义，不存在必须共享缓存才能解决的一致性问题。仿 `src/reverseGeocoder.js` 的进程内 `Map` + FIFO 上限即可。
-
+注意这条路径省的是浏览器流量和样式重建，**不省上游那次 ALS `GetStyleDescriptor` 调用**。
 
 ## 部署
 
@@ -320,7 +340,11 @@ CloudFront 模板 `infra/cloudfront-map-proxy.yaml` 由映射文件生成（每�
 node scripts/generate-cloudfront-template.js
 ```
 
-模板里的 CachePolicy / OriginRequestPolicy 名称是账号级全局唯一的（CloudFront 是全局服务），因此生成器会自动追加一个短随机后缀，避免跨 stack、跨区域或重复部署时出现 `AlreadyExists` 冲突。可用 `POLICY_NAME_SUFFIX` 固定它（如需可复现的输出）：`POLICY_NAME_SUFFIX=v1 node scripts/generate-cloudfront-template.js`。
+**该代理不缓存地图数据。** 所有行为都使用托管的 `CachingDisabled` 策略，每个瓦片、字体和 sprite 请求都会转发到 Amazon Location。[AWS Service Terms 第 82.4(a) 条](https://aws.amazon.com/service-terms/)不允许缓存地图瓦片（不像地理编码结果那样有 `IntendedUse=Storage` 例外）。这里的 CloudFront 只负责让 API Key 不出现在客户端。该策略同时关闭了 CloudFront 边缘压缩，而 CloudFront 不允许在回源请求策略里转发 `Accept-Encoding`，因此瓦片响应不经压缩。每次看地图产生的请求都按 Maps 请求计费。浏览器在一次会话内的瓦片内存缓存属于正常渲染，不受影响。
+
+模板里的 OriginRequestPolicy 名称是账号级全局唯一的（CloudFront 是全局服务），因此生成器会自动追加一个短随机后缀，避免跨 stack、跨区域或重复部署时出现 `AlreadyExists` 冲突。可用 `POLICY_NAME_SUFFIX` 固定它（如需可复现的输出）：`POLICY_NAME_SUFFIX=v1 node scripts/generate-cloudfront-template.js`。为已有栈重新生成模板时，请沿用部署时的后缀（它在策略名里，如 `…-ForwardApiKey-v1`），这样策略会原地更新，而不是被替换。
+
+> **升级原先旧版本的栈：** 重新生成模板并按下文重新部署。CloudFormation 会把所有行为切换到 `CachingDisabled`；如需立即清除，对这个分发执行一次 `/*` 失效即可。
 
 生成的模板会通过 `{{resolve:secretsmanager:location-proxy/api-keys:SecretString:<region>}}` 直接读取 JSON secret，无需再传参。在部署区域部署：
 
@@ -330,6 +354,8 @@ aws cloudformation deploy \
   --stack-name location-map-proxy \
   --region <deploy-region>
 ```
+
+模板还有两个可选参数，默认为空（不启用），可在之后单独开启：`WebACLArn`（瓦片分发的边缘 WAF 限流，见[步骤 4](#4-可选用-aws-waf-做边缘限流)）和 `OriginAllowlistKvsArn`（边缘 Origin 白名单，见[步骤 5](#5-可选边缘-origin-白名单)）。
 
 获取 CloudFront 域名（即你的 `MAP_TILE_DOMAIN`）：
 
@@ -370,7 +396,7 @@ npm start
 浏览器
   ├── 静态资源 → CloudFront（边缘缓存）→ ALB → ECS Fargate
   ├── API 请求 → CloudFront（AWS 骨干网）→ ALB → ECS Fargate → Amazon Location Service
-  └── 地图瓦片 → CloudFront（边缘缓存 + 注入 API Key）→ Amazon Location Service
+  └── 地图瓦片 → CloudFront（注入 API Key，不缓存）→ Amazon Location Service
 ```
 
 **a. 创建 ECR 仓库并推送镜像**（在部署区域）：
@@ -397,20 +423,25 @@ aws cloudformation deploy \
   --template-file infra/ecs-fargate.yaml \
   --stack-name location-proxy-ecs \
   --capabilities CAPABILITY_IAM \
+  --region <deploy-region> \
   --parameter-overrides \
     LocationApiKeysSecretArn=arn:aws:secretsmanager:<deploy-region>:<ACCOUNT_ID>:secret:location-proxy/api-keys-XXXXXX \
     MultiRegionRouting=true \
     MapTileDomain=d1234567890.cloudfront.net \
     ImageUri=<ACCOUNT_ID>.dkr.ecr.<deploy-region>.amazonaws.com/location-proxy:latest \
     DefaultMapLanguage=en \
-    OriginVerifySecret=$ORIGIN_VERIFY_SECRET \
-  --region <deploy-region>
+    OriginVerifySecret=$ORIGIN_VERIFY_SECRET
+    # 前端与 API 不同域时必须设置 AllowedOrigins（取消下一行注释，并在上一行末尾补上 " \"）。
+    # 逗号分隔列出前端源；域名较多时可填 '*'（须加引号），配合步骤 5 的边缘 Origin 白名单控制哪些站点能调用：
+    # AllowedOrigins='https://shop-a.example.com,https://shop-b.example.com'
 ```
 
 - **单区域**：设 `MultiRegionRouting=false`（home 区域即你在映射里用 `"*"` 标记的那个）。
 - **`DefaultMapLanguage`**：对应 `DEFAULT_MAP_LANGUAGE`，默认 `en`，所以可省略；上面的命令显式写出 `en` 以说明默认使用英文。它仅在请求既无显式语言、也无可推断国家时使用。可改成 `zh` 等受支持的两字母语言代码；取值非法会导致任务启动失败。
+- **`CountryResolver`**（可选）：对应 `COUNTRY_RESOLVER`，取值 `local`（默认）或 `als`，取舍见「坐标→国家判定」。原来的 `ReverseGeoCacheMax` 参数已删除；如果现有部署命令传了它，请从 `--parameter-overrides` 中去掉，否则 CloudFormation 会拒绝更新。
 - **`OriginVerifySecret`**（首次部署必填，至少 16 字符）：CloudFront 注入为 `X-Origin-Verify` 的共享密钥；缺少它的请求 ALB 一律返回 403。**更新现有栈时无需找回这个 `NoEcho` 参数的明文，也不要重新生成：从 `--parameter-overrides` 中省略 `OriginVerifySecret` 即可沿用栈中的现有值。**只有明确轮换时才传入新值。
-- **可选防护参数**（均有合理默认，按需覆盖）：`AllowedOrigins=https://app.example.com`（允许该前端读取 `/api` 的跨源响应）、`ApiRatePerSec=10` / `ApiRateBurst=20`（`/api` 每源 IP 限流）、`TrustProxy=2`（CloudFront→ALB 跳数，用于取真实客户端 IP；默认已是 `2`）、`WebACLArn=...`（挂载边缘 WAF——见下面的可选步骤）。详见[API 防护与安全说明](#api-防护与安全说明)。
+- **可选防护参数**（均有合理默认，按需覆盖）：`AllowedOrigins=https://app.example.com`（允许该前端读取 `/api` 的跨源响应；前端与 API 不同域时必须设置，域名较多时可填 `'*'`）、`ApiRatePerSec=10` / `ApiRateBurst=20`（`/api` 每源 IP 限流）、`TrustProxy=2`（CloudFront→ALB 跳数，用于取真实客户端 IP；默认已是 `2`）、`WebACLArn=...`（挂载边缘 WAF——见步骤 4）、`OriginAllowlistKvsArn=...`（`/api/*` 的边缘 Origin 白名单——见步骤 5）。详见[API 防护与安全说明](#api-防护与安全说明)。
+- **`EcrRepositoryName`**（默认 `location-proxy`，与步骤 **a** 中创建的仓库一致）：将任务执行角色的 `ecr:BatchGetImage` / `GetDownloadUrlForLayer` / `BatchCheckLayerAvailability` 权限限定到这一个仓库，而不是账户内所有仓库。仅当你的 ECR 仓库使用了不同名称时才需要覆盖此参数——必须与 `ImageUri` 中的仓库路径一致，且在同一账户和区域内。
 
 > **以后仅更新代码/映射时**：如果重新 build 并推送到同一个镜像 tag（`:latest`），模板和参数都没有变化，`cloudformation deploy` 会提示 *"No changes to deploy"*，此时需要：
 > - 执行 `aws ecs update-service --cluster <cluster> --service <service> --force-new-deployment --region <deploy-region>`。
@@ -443,28 +474,125 @@ aws cloudformation describe-stacks \
 
 ### 4. 可选：用 AWS WAF 做边缘限流
 
-WAF 速率规则在 CloudFront 边缘按客户端 IP 限流——是每 task 应用内限流之上的全局兜底。跳过此步则仅用应用内限流。
+WAF 速率规则在 CloudFront 边缘按客户端 IP 限流，被拦的请求不回源、不调用 ALS。它是每 task 应用内限流之上的全局兜底；瓦片分发没有应用内限流，只能靠它。跳过此步则 `/api` 仅有应用内限流，瓦片不限流。
 
-`CLOUDFRONT` 作用域的 WebACL **只能**在 **us-east-1** 创建,因此无论你的部署区域是哪里,它都单独放在一个小栈（`infra/waf-webacl.yaml`）里。在 us-east-1 部署：
+`CLOUDFRONT` 作用域的 WebACL **只能**在 **us-east-1** 创建,因此无论你的部署区域是哪里,它都单独放在一个小栈（`infra/waf-webacl.yaml`）里。**为两个分发各部署一份**：一次浏览地图产生的瓦片请求远多于 API 调用，两者需要不同的阈值。
 
 ```bash
+# 应用 / API 分发
 aws cloudformation deploy \
   --template-file infra/waf-webacl.yaml \
   --stack-name location-proxy-waf \
   --parameter-overrides WafRateLimit=2000 \
   --region us-east-1
+
+# 地图瓦片分发（阈值更高，按实际流量调整）
+aws cloudformation deploy \
+  --template-file infra/waf-webacl.yaml \
+  --stack-name location-proxy-tiles-waf \
+  --parameter-overrides WafRateLimit=10000 \
+  --region us-east-1
 ```
 
-取得 WebACL ARN 后,加上 `WebACLArn=<arn>` 重跑 ECS 部署（步骤 b）——CloudFront 是全局服务,所以尽管 ECS 栈在你的业务区域,us-east-1 的 WebACL 仍能挂到分发上：
+取得两个 WebACL ARN：
 
 ```bash
-aws cloudformation describe-stacks \
-  --stack-name location-proxy-waf \
-  --query 'Stacks[0].Outputs[?OutputKey==`WebACLArn`].OutputValue' \
-  --output text --region us-east-1
+for s in location-proxy-waf location-proxy-tiles-waf; do
+  aws cloudformation describe-stacks --stack-name $s \
+    --query 'Stacks[0].Outputs[?OutputKey==`WebACLArn`].OutputValue' \
+    --output text --region us-east-1
+done
 ```
 
-> `WafRateLimit` 是每个 IP 每滚动 5 分钟窗口的请求数（默认 `2000`，最小 `100`）。
+分别挂到两个分发上（CloudFront 是全局服务，us-east-1 的 WebACL 能挂到任何区域栈创建的分发；`cloudformation deploy` 对未传入的参数沿用栈中现有值）：
+
+```bash
+# API 分发：在 ECS 栈上加 WebACLArn
+aws cloudformation deploy \
+  --template-file infra/ecs-fargate.yaml \
+  --stack-name location-proxy-ecs \
+  --capabilities CAPABILITY_IAM \
+  --region <deploy-region> \
+  --parameter-overrides WebACLArn=<location-proxy-waf 的 ARN>
+
+# 瓦片分发：在瓦片栈上加 WebACLArn
+aws cloudformation deploy \
+  --template-file infra/cloudfront-map-proxy.yaml \
+  --stack-name location-map-proxy \
+  --region <deploy-region> \
+  --parameter-overrides WebACLArn=<location-proxy-tiles-waf 的 ARN>
+```
+
+> - `WafRateLimit` 是每个 IP 每滚动 5 分钟窗口的请求数（默认 `2000`，最小 `100`）。移动网络和企业出口常有大量用户共用一个 IP（运营商级 NAT），瓦片阈值宜宽松，先从 `10000` 起步，再按 CloudWatch 指标 `<stack>-ratelimit` 调整。
+> - **可选：按站点（`Origin`）限流** —— 设 `WafOriginRateLimit=<n>`（默认 `0` 即不启用，启用时至少 `10`）会再加一条规则：每个 `Origin` 每 5 分钟最多 `n` 个请求，**统计的是该站点所有访客的总和**。它限制的是"单个站点（包括被冒用的已授权 `Origin`）最多能消耗多少"，阈值必须高于你最繁忙站点的正常峰值，否则会误伤该站点的真实用户。建议先不启用，根据 WAF 日志里各站点的实际请求量再设定。不带 `Origin` 的请求不计入此规则。
+> - 重新生成瓦片模板时请沿用原来的 `POLICY_NAME_SUFFIX`（见步骤 2）。
+
+### 5. 可选：边缘 Origin 白名单
+
+只允许你登记过的前端站点在浏览器里调用 `/api` 和加载瓦片。其他网站的请求在 CloudFront 边缘直接返回 403，不回源、不调用 ALS、不计费；独立站侧无需任何改造。原理与局限见[API 防护与安全说明](#api-防护与安全说明)：**它不能阻止伪造 `Origin` 的脚本**，务必同时启用步骤 4 的 WAF 限流。
+
+**a. 创建白名单存储**（CloudFront KeyValueStore，单独成栈；删除栈时保留数据）：
+
+```bash
+aws cloudformation deploy \
+  --template-file infra/origin-allowlist.yaml \
+  --stack-name location-proxy-origin-allowlist \
+  --region <deploy-region>
+
+aws cloudformation describe-stacks \
+  --stack-name location-proxy-origin-allowlist \
+  --query 'Stacks[0].Outputs[?OutputKey==`KvsArn`].OutputValue' \
+  --output text --region <deploy-region>
+```
+
+**b. 写入允许的站点**。从示例文件复制一份再编辑（`config/origins.txt` 已在 `.gitignore` 中，不会被提交）：
+
+```bash
+cp config/origins-example.txt config/origins.txt
+```
+
+每行一个 origin，格式为 `scheme://host[:port]`，不带路径和结尾斜杠，`#` 之后为注释。只做精确匹配、不支持通配符，所以 www 与裸域名要分别列出；国际化域名写 punycode（`xn--…`）。如果使用自带演示页（步骤 3 的 `ServiceUrl`），它跨域加载瓦片，必须把它取消注释并列入。
+
+用同步脚本写入（需要 AWS CLI v2；**文件即唯一事实源**，存储中有而文件中没有的站点会被删除；脚本默认只预览）：
+
+```bash
+node scripts/sync-origin-allowlist.js --kvs-arn <KvsArn> --file config/origins.txt          # 预览增删
+node scripts/sync-origin-allowlist.js --kvs-arn <KvsArn> --file config/origins.txt --apply  # 写入
+```
+
+脚本会把每行规范化成浏览器实际发送的格式（小写、去掉默认端口），格式错误的行会报出行号并中止；文件为空时拒绝执行（空白名单会拒绝所有请求）。每次 API 调用最多写 50 个 key，数千个站点会自动分批。之后增删站点只需改文件再运行一次，几秒内在边缘生效，无需重新部署。
+
+**c. 挂到两个分发上**。**务必在 b 完成后再做**——函数是 fail closed 的，白名单为空或缺了某个站点，该站点会立即被拒绝：
+
+```bash
+# 瓦片分发
+aws cloudformation deploy \
+  --template-file infra/cloudfront-map-proxy.yaml \
+  --stack-name location-map-proxy \
+  --region <deploy-region> \
+  --parameter-overrides OriginAllowlistKvsArn=<KvsArn>
+
+# API 分发（/api/*）；有边缘白名单把关后，CORS 可放开为 '*'
+aws cloudformation deploy \
+  --template-file infra/ecs-fargate.yaml \
+  --stack-name location-proxy-ecs \
+  --capabilities CAPABILITY_IAM \
+  --region <deploy-region> \
+  --parameter-overrides OriginAllowlistKvsArn=<KvsArn> AllowedOrigins='*'
+```
+
+**d. 验证**：未登记的 `Origin` 应得到带 `x-origin-allowlist: denied` 头的 403，已登记的应正常返回：
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Origin: https://not-listed.example' https://<ServiceUrl 域名>/api/map-styles    # 403
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Origin: https://shop-a.example.com' https://<ServiceUrl 域名>/api/map-styles  # 200
+curl -s -D - -o /dev/null -H 'Origin: https://not-listed.example' https://<MAP_TILE_DOMAIN>/<home-region>/ | grep -i x-origin-allowlist
+```
+
+> - **判定规则**：瓦片请求必须带已登记的 `Origin`（瓦片总是跨域加载，浏览器一定会带）。`/api/*` 请求带 `Origin` 时同样必须已登记；不带 `Origin` 时仅放行 `Sec-Fetch-Site: same-origin` 的请求，即同一分发上的自带演示页（浏览器同源 GET 不发 `Origin`），其他一律拒绝。KeyValueStore 读取失败时同样拒绝。
+> - **服务端调用 `/api`**（如你自己的后端直接调用）也会被拒绝，除非它带上一个已登记的 `Origin` 头。
+> - **关闭**：把两个栈的 `OriginAllowlistKvsArn` 重新部署为空值（`OriginAllowlistKvsArn=`），白名单数据仍保留在 KeyValueStore 里。
+> - **费用**：CloudFront Functions 每百万次调用 $0.10（瓦片分发本来就在运行函数，`/api/*` 新增一次），KeyValueStore 每百万次读取 $0.03，见 [CloudFront 定价](https://aws.amazon.com/cloudfront/pricing/)。
 
 ## 更新国家→区域映射
 
@@ -483,6 +611,8 @@ npm test
 ## 许可
 
 本项目基于 MIT-0 许可证授权。详见 LICENSE 文件。
+
+`data/country-boundaries.json.gz` 由 [Natural Earth](https://www.naturalearthdata.com/) 数据生成（公有领域）。
 
 ---
 

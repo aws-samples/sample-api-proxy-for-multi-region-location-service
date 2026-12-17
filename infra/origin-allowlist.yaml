@@ -1,0 +1,30 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: CloudFront KeyValueStore holding the edge Origin allowlist for the Location Service Proxy
+# One key per allowed browser origin (e.g. https://shop.example.com), read by
+# the CloudFront Functions on the tile distribution (OriginAllowlistKvsArn
+# parameter of infra/cloudfront-map-proxy.yaml) and on /api/* of the app
+# distribution (OriginAllowlistKvsArn of infra/ecs-fargate.yaml).
+#
+# Kept in its own stack so the allowlist data outlives the distributions and is
+# never wiped by toggling a feature parameter. Populate it with
+# scripts/sync-origin-allowlist.js BEFORE passing the ARN to either stack: the
+# functions fail closed, so an empty store denies every cross-origin request.
+#
+# KeyValueStore is a global CloudFront resource; deploy this stack in the same
+# region as the other stacks.
+
+Resources:
+  OriginAllowlist:
+    Type: AWS::CloudFront::KeyValueStore
+    # Retained on stack deletion/replacement: the store holds the customer's
+    # site list, which is not reproducible from this template.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: !Ref AWS::StackName
+      Comment: Allowed browser origins (key = scheme://host[:port]) for the Location Service Proxy
+
+Outputs:
+  KvsArn:
+    Description: Pass this as OriginAllowlistKvsArn to the tile stack and the ecs-fargate stack
+    Value: !GetAtt OriginAllowlist.Arn

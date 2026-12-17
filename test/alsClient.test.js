@@ -377,83 +377,20 @@ test("request timeout interrupts retry backoff and preserves the total budget", 
   assert.strictEqual(calls, 1, "no retry should start after the deadline");
 });
 
-// --- upstream cache-header logging (groundwork for a descriptor cache) ---
-// Captures console.log while running fn.
-async function captureLog(fn) {
+// --- getStyleDescriptor does not log ---
+// The one-off upstream cache-header logging was removed with the descriptor
+// cache evaluation (the project does not cache ALS data).
+test("getStyleDescriptor writes nothing to the log", async () => {
   const lines = [];
   const original = console.log;
   console.log = (...args) => lines.push(args.join(" "));
   try {
-    await fn();
+    const als = createAlsClient({ fetchImpl: fakeFetch({}, {}) });
+    await als.getStyleDescriptor({ region: "eu-west-1", key: "k", styleName: "Standard" });
   } finally {
     console.log = original;
   }
-  return lines;
-}
-// fake fetch whose response carries headers (the real fetch Response shape).
-function fakeFetchWithHeaders(headers, body = {}) {
-  return async () => ({
-    ok: true,
-    status: 200,
-    headers: { get: (name) => headers[name.toLowerCase()] ?? null },
-    json: async () => body,
-  });
-}
-
-test("getStyleDescriptor logs the upstream cache headers", async () => {
-  const als = createAlsClient({
-    fetchImpl: fakeFetchWithHeaders({
-      "cache-control": "max-age=86400",
-      etag: '"abc123"',
-      age: "42",
-    }),
-  });
-  const lines = await captureLog(() =>
-    als.getStyleDescriptor({ region: "eu-west-1", key: "k", styleName: "Standard" })
-  );
-  assert.strictEqual(lines.length, 1);
-  assert.match(lines[0], /eu-west-1\/Standard/);
-  assert.match(lines[0], /cache-control=max-age=86400/);
-  assert.match(lines[0], /etag="abc123"/);
-  assert.match(lines[0], /age=42/);
-});
-
-test("cache headers are logged ONCE per (region, style), not per request", async () => {
-  // The point is to learn the real values, not to emit a line per request.
-  const als = createAlsClient({ fetchImpl: fakeFetchWithHeaders({ "cache-control": "max-age=1" }) });
-  const lines = await captureLog(async () => {
-    for (let i = 0; i < 5; i++) {
-      await als.getStyleDescriptor({ region: "eu-west-1", key: "k", styleName: "Standard" });
-    }
-    await als.getStyleDescriptor({ region: "eu-west-1", key: "k", styleName: "Monochrome" });
-    await als.getStyleDescriptor({ region: "us-east-1", key: "k", styleName: "Standard" });
-  });
-  assert.strictEqual(lines.length, 3, "one line per distinct (region, style)");
-  assert.ok(lines.some((l) => l.includes("eu-west-1/Standard")));
-  assert.ok(lines.some((l) => l.includes("eu-west-1/Monochrome")));
-  assert.ok(lines.some((l) => l.includes("us-east-1/Standard")));
-});
-
-test("the cache-header log never contains the API key", async () => {
-  // The request URL carries ?key=<apiKey>; logging it would leak the key to
-  // CloudWatch, so only region/style/headers may be logged.
-  const als = createAlsClient({ fetchImpl: fakeFetchWithHeaders({ etag: '"e"' }) });
-  const lines = await captureLog(() =>
-    als.getStyleDescriptor({ region: "eu-west-1", key: "v1.public.SUPERSECRET", styleName: "Standard" })
-  );
-  assert.strictEqual(lines.length, 1);
-  assert.ok(!lines[0].includes("SUPERSECRET"), "API key leaked into the log");
-  assert.ok(!lines[0].includes("key="), "request URL leaked into the log");
-});
-
-test("missing upstream cache headers log as (none) instead of throwing", async () => {
-  // Some responses (and the test fakes elsewhere in this file) carry no headers.
-  const als = createAlsClient({ fetchImpl: fakeFetch({}, {}) });
-  const lines = await captureLog(() =>
-    als.getStyleDescriptor({ region: "eu-west-1", key: "k", styleName: "Standard" })
-  );
-  assert.strictEqual(lines.length, 1);
-  assert.match(lines[0], /cache-control=\(none\).*etag=\(none\)/);
+  assert.deepStrictEqual(lines, []);
 });
 
 // --- reverseGeocodePlace (full place for a map click) ---

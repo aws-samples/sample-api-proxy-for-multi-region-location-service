@@ -1,6 +1,6 @@
 const { test } = require("node:test");
 const assert = require("node:assert");
-const { buildTemplate } = require("../scripts/generate-cloudfront-template");
+const { buildTemplate, CACHING_DISABLED_POLICY_ID } = require("../scripts/generate-cloudfront-template");
 
 test("generates one origin + behavior + function per region", () => {
   const tpl = buildTemplate(["ap-northeast-1", "eu-west-1"], "location-proxy/api-keys");
@@ -9,7 +9,7 @@ test("generates one origin + behavior + function per region", () => {
   assert.match(tpl, /EuWest1AppendKeyFunction/);
   assert.match(tpl, /SecretString:ap-northeast-1/);
   assert.match(tpl, /SecretString:eu-west-1/);
-  // path-prefixed cache behavior per region
+  // path-prefixed behavior per region
   assert.match(tpl, /PathPattern: \/ap-northeast-1\/\*/);
   assert.match(tpl, /PathPattern: \/eu-west-1\/\*/);
   // origin domain per region
@@ -62,14 +62,95 @@ test("distribution enables HTTP/2 and HTTP/3 for viewers (default is http1.1)", 
   assert.match(tpl, /HttpVersion: http2and3/);
 });
 
-test("policy suffix makes account-global policy names unique", () => {
+test("policy suffix makes the account-global origin request policy name unique", () => {
   const tpl = buildTemplate(["eu-west-1"], "s", "ab12cd");
-  assert.match(tpl, /Name: !Sub "\$\{AWS::StackName\}-MapTileCache-ab12cd"/);
   assert.match(tpl, /Name: !Sub "\$\{AWS::StackName\}-ForwardApiKey-ab12cd"/);
 });
 
-test("no suffix keeps the base policy names (backward compatible)", () => {
+test("no suffix keeps the base policy name (backward compatible)", () => {
   const tpl = buildTemplate(["eu-west-1"], "s");
-  assert.match(tpl, /Name: !Sub "\$\{AWS::StackName\}-MapTileCache"/);
   assert.match(tpl, /Name: !Sub "\$\{AWS::StackName\}-ForwardApiKey"/);
+});
+
+// AWS Service Terms §82.4(a): map tiles must not be cached. Every behavior —
+// default and per-region — must use the managed CachingDisabled policy, and the
+// template must not define a caching policy of its own.
+test("every behavior disables caching of ALS map data", () => {
+  const tpl = buildTemplate(["ap-northeast-1", "eu-west-1", "us-east-1"], "s", "", "ap-northeast-1");
+  const policyIds = [...tpl.matchAll(/CachePolicyId: (\S+)/g)].map((m) => m[1]);
+  assert.strictEqual(policyIds.length, 4, "default behavior + one per region");
+  for (const id of policyIds) assert.strictEqual(id, CACHING_DISABLED_POLICY_ID);
+  assert.doesNotMatch(tpl, /AWS::CloudFront::CachePolicy/);
+  assert.doesNotMatch(tpl, /DefaultTTL|MaxTTL|MinTTL/);
+  assert.doesNotMatch(tpl, /Compress: true/);
+});
+
+test("the API key is still the only query string forwarded to ALS", () => {
+  const tpl = buildTemplate(["eu-west-1"], "s");
+  assert.match(tpl, /QueryStringBehavior: whitelist\n\s+QueryStrings: \[key\]/);
+});
+
+// CloudFront rejects Accept-Encoding in an origin request policy at deploy time
+// ("The parameter Headers contains Accept-Encoding that is not allowed."), so
+// the policy must forward no headers at all.
+test("the origin request policy forwards no headers (Accept-Encoding is rejected by CloudFront)", () => {
+  const tpl = buildTemplate(["eu-west-1"], "s");
+  assert.match(tpl, /HeadersConfig: \{ HeaderBehavior: none \}/);
+  assert.doesNotMatch(tpl, /Accept-Encoding/);
+  assert.match(tpl, /CookieBehavior: none/);
+});
+
+// ---- optional edge protections (WAF + Origin allowlist) ----
+
+const { tileFunctionCode } = require("../scripts/edge-functions");
+
+function indent(code, n) {
+  const pad = " ".repeat(n);
+  return code
+    .split("\n")
+    .map((l) => (l ? pad + l : l))
+    .join("\n");
+}
+
+test("WebACLArn and OriginAllowlistKvsArn are optional parameters (default empty)", () => {
+  const tpl = buildTemplate(["eu-west-1"], "s");
+  assert.match(tpl, /\nParameters:\n/);
+  assert.match(tpl, /  WebACLArn:\n    Type: String\n    Default: ""/);
+  assert.match(tpl, /  OriginAllowlistKvsArn:\n    Type: String\n    Default: ""/);
+  // Empty, or exactly the KVS ARN shape CloudFormation requires for the association.
+  assert.match(
+    tpl,
+    /AllowedPattern: "\^\$\|\^arn:aws\(-\[a-z\]\+\)\*:cloudfront::\[0-9\]\{12\}:key-value-store\/\[0-9a-fA-F-\]\{36\}\$"/
+  );
+  assert.match(tpl, /HasWebACL: !Not \[!Equals \[!Ref WebACLArn, ""\]\]/);
+  assert.match(tpl, /HasOriginAllowlist: !Not \[!Equals \[!Ref OriginAllowlistKvsArn, ""\]\]/);
+});
+
+test("the distribution attaches the WebACL only when an ARN is supplied", () => {
+  const tpl = buildTemplate(["eu-west-1"], "s");
+  assert.match(tpl, /WebACLId: !If \[HasWebACL, !Ref WebACLArn, !Ref "AWS::NoValue"\]/);
+});
+
+test("every region function associates the KVS only when the allowlist is enabled", () => {
+  const regions = ["ap-northeast-1", "eu-west-1"];
+  const tpl = buildTemplate(regions, "s");
+  const assoc = [
+    ...tpl.matchAll(
+      /KeyValueStoreAssociations: !If\n\s+- HasOriginAllowlist\n\s+- - KeyValueStoreARN: !Ref OriginAllowlistKvsArn\n\s+- !Ref "AWS::NoValue"/g
+    ),
+  ];
+  assert.strictEqual(assoc.length, regions.length);
+});
+
+test("every region function switches between allowlist and plain code", () => {
+  const regions = ["ap-northeast-1", "eu-west-1"];
+  const tpl = buildTemplate(regions, "s");
+  assert.strictEqual([...tpl.matchAll(/FunctionCode: !If\n\s+- HasOriginAllowlist\n/g)].length, regions.length);
+  for (const r of regions) {
+    assert.ok(tpl.includes(indent(tileFunctionCode(r, { originAllowlist: true }), 12)), `${r} allowlist code`);
+    assert.ok(tpl.includes(indent(tileFunctionCode(r, { originAllowlist: false }), 12)), `${r} plain code`);
+    // both branches resolve the same region key
+    const refs = tpl.match(new RegExp(`SecretString:${r}\\}\\}`, "g"));
+    assert.strictEqual(refs.length, 2);
+  }
 });

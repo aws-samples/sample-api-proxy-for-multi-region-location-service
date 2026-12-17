@@ -76,14 +76,16 @@ Parameters:
     Description: >-
       Express 'trust proxy' hop count. In this stack the chain is CloudFront→ALB
       (2 hops), so 2 makes the rate-limiter read the real, unspoofable client IP.
-  ReverseGeoCacheMax:
-    Type: Number
-    Default: 200000
-    MinValue: 1
+  CountryResolver:
+    Type: String
+    Default: local
+    AllowedValues: [local, als]
     Description: >-
-      FIFO cap for the per-task reverse-geocode grid cache (backstop against
-      unbounded growth). ~few tens of MB at the default; raise for very
-      geographically-diverse traffic.
+      How a coordinate becomes a country for routing and language defaulting.
+      local = bundled Natural Earth borders (no ALS call; may differ from ALS by
+      up to a few hundred metres near borders). als = one home-region
+      ReverseGeocode per lookup, matching ALS exactly, never cached (AWS Service
+      Terms 82.4(a)).
   DefaultMapLanguage:
     Type: String
     Default: en
@@ -101,6 +103,18 @@ Parameters:
   ImageUri:
     Type: String
     Description: ECR image URI (e.g. 123456789012.dkr.ecr.us-east-1.amazonaws.com/location-proxy:latest)
+  EcrRepositoryName:
+    Type: String
+    Default: location-proxy
+    Description: >-
+      Name of the ECR repository ImageUri is pulled from (just the
+      repository, e.g. "location-proxy" or "team/location-proxy" — not the
+      registry host or tag). Used to scope the task execution role's
+      ecr:BatchGetImage/GetDownloadUrlForLayer/BatchCheckLayerAvailability
+      permissions to this one repository instead of every repository in the
+      account. Must match the repository created in step 1 of the README and
+      the path portion of ImageUri, in the same account and region as this
+      stack — change it if you used a different repository name.
   DesiredCount:
     Type: Number
     Default: 2
@@ -126,10 +140,22 @@ Parameters:
       limiting. Leave empty to deploy without an edge WebACL. CloudFront is
       global, so a us-east-1 WebACL ARN attaches fine even though this stack runs
       in the business region.
+  OriginAllowlistKvsArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:aws(-[a-z]+)*:cloudfront::[0-9]{12}:key-value-store/[0-9a-fA-F-]{36}$"
+    Description: >-
+      Optional. ARN of the CloudFront KeyValueStore holding allowlisted browser
+      origins (infra/origin-allowlist.yaml). When set, /api/* requests whose
+      Origin is not a key in the store get 403 at the edge (the same-origin demo
+      page is still admitted). Populate the store BEFORE setting this - an empty
+      store denies every cross-origin request. Empty = disabled.
 
 Conditions:
   # Attach the edge WebACL only when an ARN is supplied.
   HasWebACL: !Not [!Equals [!Ref WebACLArn, ""]]
+  # Run the edge Origin allowlist on /api/* only when a KVS ARN is supplied.
+  HasOriginAllowlist: !Not [!Equals [!Ref OriginAllowlistKvsArn, ""]]
 
 Resources:
   # ---- VPC ----
@@ -331,16 +357,39 @@ Resources:
             Principal:
               Service: ecs-tasks.amazonaws.com
             Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      # Least-privilege replacement for the AWS-managed
+      # AmazonECSTaskExecutionRolePolicy: that managed policy grants
+      # secretsmanager:GetSecretValue and logs:CreateLogStream/PutLogEvents on
+      # Resource "*", letting a compromised task read every secret in the
+      # account. This inline policy scopes each action to only what the task
+      # actually needs: ecr:GetAuthorizationToken stays Resource "*" (it is an
+      # account-level action with no resource-level scoping support), the
+      # repository-level ECR pull actions are scoped to EcrRepositoryName
+      # (parsing a repo ARN out of ImageUri isn't reliable — a digest-pinned
+      # URI's "@sha256:..." contains a colon, so a naive split on ":" to
+      # strip a tag breaks), and the log/secret actions are scoped to this
+      # stack's own log group and the one Location API keys secret.
       Policies:
-        - PolicyName: SecretsManagerRead
+        - PolicyName: ECSTaskExecutionPolicy
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
               - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
                 Action:
-                  - secretsmanager:GetSecretValue
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:BatchGetImage
+                Resource: !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${EcrRepositoryName}"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/${AWS::StackName}:*"
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
                 Resource: !Ref LocationApiKeysSecretArn
 
   TaskDefinition:
@@ -373,8 +422,8 @@ Resources:
               Value: !Ref ApiRateBurst
             - Name: TRUST_PROXY
               Value: !Ref TrustProxy
-            - Name: REVERSE_GEO_CACHE_MAX
-              Value: !Ref ReverseGeoCacheMax
+            - Name: COUNTRY_RESOLVER
+              Value: !Ref CountryResolver
             - Name: DEFAULT_MAP_LANGUAGE
               Value: !Ref DefaultMapLanguage
           Secrets:
@@ -457,6 +506,58 @@ Resources:
         QueryStringsConfig:
           QueryStringBehavior: all
 
+  # Edge Origin allowlist for /api/*: denies (403) a browser Origin that is not
+  # a key in the KVS, before the request reaches the ALB or ALS. Abuse control,
+  # NOT authentication - non-browser clients can send any Origin; pair with WAF
+  # rate limiting. Source of truth: scripts/edge-functions.js (a test keeps this
+  # copy byte-identical).
+  ApiOriginAllowlistFunction:
+    Type: AWS::CloudFront::Function
+    Condition: HasOriginAllowlist
+    Properties:
+      Name: !Sub "${AWS::StackName}-ApiOriginAllowlist"
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Deny /api requests from origins not in the allowlist KVS
+        Runtime: cloudfront-js-2.0
+        KeyValueStoreAssociations:
+          - KeyValueStoreARN: !Ref OriginAllowlistKvsArn
+      FunctionCode: |
+        import cf from 'cloudfront';
+        const kvs = cf.kvs();
+
+        function deny() {
+          return {
+            statusCode: 403,
+            statusDescription: 'Forbidden',
+            headers: {
+              'cache-control': { value: 'no-store' },
+              'x-origin-allowlist': { value: 'denied' }
+            }
+          };
+        }
+
+        async function originAllowed(request) {
+          var origin = request.headers.origin;
+          if (!origin || !origin.value) return false;
+          try {
+            return await kvs.exists(origin.value.toLowerCase());
+          } catch (e) {
+            return false;
+          }
+        }
+
+        async function handler(event) {
+          var request = event.request;
+          if (!request.headers.origin) {
+            var site = request.headers['sec-fetch-site'];
+            if (site && site.value === 'same-origin') return request;
+            return deny();
+          }
+          if (!(await originAllowed(request))) return deny();
+          return request;
+        }
+
   CDN:
     Type: AWS::CloudFront::Distribution
     DependsOn: ECSService
@@ -500,6 +601,11 @@ Resources:
             # they never reach the origin at all.
             AllowedMethods: [GET, HEAD, OPTIONS]
             Compress: true
+            FunctionAssociations: !If
+              - HasOriginAllowlist
+              - - EventType: viewer-request
+                  FunctionARN: !GetAtt ApiOriginAllowlistFunction.FunctionMetadata.FunctionARN
+              - !Ref "AWS::NoValue"
           - PathPattern: /health
             TargetOriginId: ALBOrigin
             ViewerProtocolPolicy: redirect-to-https

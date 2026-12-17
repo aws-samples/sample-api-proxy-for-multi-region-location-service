@@ -1,6 +1,7 @@
 node_modules/
 .env
 config/country-region-map.json
+config/origins.txt
 infra/cloudfront-map-proxy.yaml
 .kiro/
 .vscode/
@@ -9,3 +10,5 @@ docs/superpowers/
 .remember/
 # Code review reports produced by the review agent — local artifacts, not source.
 semantic-review/
+.protoshield/
+.DS_Store
