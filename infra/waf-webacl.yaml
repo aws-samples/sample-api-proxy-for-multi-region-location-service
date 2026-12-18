@@ -21,20 +21,35 @@ Parameters:
       the per-task in-app limiter (which is per-task and only protects ALS
       spend). Requests blocked here never reach ALB/ECS/ALS, so they cost
       ~nothing and don't burn ALS quota.
+  # String, not Number: only String supports AllowedPattern, and a Number
+  # parameter becomes a string under Ref anyway.
   WafOriginRateLimit:
-    Type: Number
-    Default: 0
-    MinValue: 0
+    Type: String
+    Default: "0"
+    AllowedPattern: "^(0|[1-9][0-9]{1,9})$"
+    ConstraintDescription: must be 0 (disabled) or an integer of at least 10 (the WAF minimum)
     Description: >-
       Optional per-Origin cap: max requests per rolling 5-minute window for each
       distinct Origin header (i.e. per frontend site), summed over ALL of that
-      site's visitors. 0 = disabled; otherwise at least 10. Bounds how much a
-      single (possibly spoofed) allowlisted Origin can consume. Set it ABOVE the
-      peak legitimate traffic of your busiest site, or that site's real users
-      get blocked. Requests without an Origin header are not counted.
+      site's visitors. 0 = disabled; otherwise at least 10. Requests without an
+      Origin header are not counted. CAUTION: Origin is client-controlled, so
+      anyone sending a site's Origin from enough IPs (each under WafRateLimit)
+      can push that site over the cap; with Block, its real users then get 403
+      for the rest of the window. Start with WafOriginRateAction=Count, size the
+      limit from the metric, and switch to Block only if a site's traffic is
+      being abused and you accept that trade-off.
+  WafOriginRateAction:
+    Type: String
+    Default: Count
+    AllowedValues: [Count, Block]
+    Description: >-
+      What the per-Origin rule does over the limit. Count (default) only records
+      matches in the "<stack>-ratelimit-origin" CloudWatch metric and sampled
+      requests; Block returns 403. See the CAUTION on WafOriginRateLimit.
 
 Conditions:
   HasOriginRateRule: !Not [!Equals [!Ref WafOriginRateLimit, "0"]]
+  OriginRateBlocks: !Equals [!Ref WafOriginRateAction, Block]
 
 Resources:
   WebACL:
@@ -64,8 +79,7 @@ Resources:
           - HasOriginRateRule
           - Name: RateLimitPerOrigin
             Priority: 1
-            Action:
-              Block: {}
+            Action: !If [OriginRateBlocks, { Block: {} }, { Count: {} }]
             Statement:
               RateBasedStatement:
                 Limit: !Ref WafOriginRateLimit
